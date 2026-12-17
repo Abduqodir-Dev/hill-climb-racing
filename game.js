@@ -102,9 +102,11 @@
         const pointVx=car.vx-car.av*ry;
         const pointVy=car.vy+car.av*rx;
         const normalSpeed=pointVx*nx+pointVy*ny;
-        const spring=250*compression;
-        const damper=30*normalSpeed;
-        const normalForce=Math.max(0,Math.min(5200,spring+damper));
+        // A damper must push against the wheel's velocity along the terrain normal.
+        // normalSpeed is negative while landing/falling, so subtracting it adds damping.
+        const spring=180*compression;
+        const damping=34*normalSpeed;
+        const normalForce=Math.max(0,Math.min(4200,spring-damping));
         const fx=nx*normalForce, fy=ny*normalForce;
         forceX+=fx; forceY+=fy;
         torque+=rx*fy-ry*fx;
@@ -155,7 +157,7 @@
       car.x+=deepest.nx*deepest.penetration;
       car.y+=deepest.ny*deepest.penetration;
       const vn=car.vx*deepest.nx+car.vy*deepest.ny;
-      if(vn<0) {car.vx-=deepest.nx*vn*1.12;car.vy-=deepest.ny*vn*1.12;}
+      if(vn<0) {car.vx-=deepest.nx*vn;car.vy-=deepest.ny*vn;}
       car.grounded=true;
     }
 
