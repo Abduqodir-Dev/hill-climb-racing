@@ -70,65 +70,104 @@
     if(!running || paused) return;
     const throttle=keys.gas?1:0, brake=keys.brake?1:0;
     const speed=Math.abs(car.vx);
-    fuel=Math.max(0,fuel-dt*(.30+throttle*.42+speed*.00018));
+    fuel=Math.max(0,fuel-dt*(.28+throttle*.38+speed*.00016));
     if(fuel<=0){finish("fuel");return;}
 
-    // Longitudinal engine/brake forces with a speed-dependent power curve.
-    const driveForce=throttle*(560-Math.min(260,speed*.48));
-    const brakeForce=brake*(Math.abs(car.vx)>18?Math.sign(car.vx)*760:0);
-    const rollingDrag=car.vx*0.72;
-    car.vx+=(driveForce-brakeForce-rollingDrag)*dt;
-    car.vx=Math.max(-150,Math.min(520,car.vx));
-
-    // Semi-implicit rigid-body integration. The two wheels act as independent
-    // spring-damper contacts, applying both lift and pitch torque to the chassis.
-    const mass=1, inertia=4300, springK=235, damperC=25;
-    let verticalForce=mass*gravity;
-    let pitchTorque=0;
-    let contacts=0;
+    // Forces are expressed in screen-space pixels and integrated at a fixed step.
+    const mass=1.0, inertia=3900, g=1500;
     const wheelOffsets=[-car.wheelBase/2,car.wheelBase/2];
+    const c=Math.cos(car.angle), s=Math.sin(car.angle);
+    let forceX=0, forceY=mass*g, torque=0, contacts=0;
+    const contactsInfo=[];
+
+    // Gravity component along the local terrain slope.
+    const m=slope(car.x);
+    forceX += -mass*g*m/(1+m*m);
+
+    // Wheel suspension: independent spring + damper at each wheel mount.
+    // The normal force also creates chassis pitch torque around its centre of mass.
     for(const off of wheelOffsets) {
-      const c=Math.cos(car.angle), s=Math.sin(car.angle);
-      const localY=18;
-      const wx=car.x+off*c-localY*s;
-      const wy=car.y+off*s+localY*c;
-      const groundCenter=terrain(wx)-car.wheelR;
-      const restGap=28;
-      const gap=groundCenter-wy;
-      const compression=restGap-gap;
+      const localX=off, localY=18;
+      const rx=localX*c-localY*s;
+      const ry=localX*s+localY*c;
+      const wx=car.x+rx, wy=car.y+ry;
+      const terrainSlope=slope(wx);
+      const normalLen=Math.sqrt(1+terrainSlope*terrainSlope);
+      const nx=-terrainSlope/normalLen, ny=-1/normalLen;
+      const surfaceY=terrain(wx);
+      const signedGap=((surfaceY-wy)-car.wheelR*normalLen)/normalLen;
+      const restLength=28;
+      const compression=restLength-signedGap;
       if(compression>0) {
-        const pointVy=car.vy+car.av*off;
-        const springForce=Math.max(0,Math.min(5200,springK*compression-damperC*pointVy));
-        verticalForce-=springForce;
-        pitchTorque+=-off*springForce;
+        const pointVx=car.vx-car.av*ry;
+        const pointVy=car.vy+car.av*rx;
+        const normalSpeed=pointVx*nx+pointVy*ny;
+        const spring=250*compression;
+        const damper=30*normalSpeed;
+        const normalForce=Math.max(0,Math.min(5200,spring+damper));
+        const fx=nx*normalForce, fy=ny*normalForce;
+        forceX+=fx; forceY+=fy;
+        torque+=rx*fy-ry*fx;
         contacts++;
-        // Tire traction couples wheel contact to forward movement.
-        car.vx*=Math.pow(.9992,dt*60);
+        contactsInfo.push({wx,wy,rx,ry,nx,ny,compression});
       }
     }
     car.grounded=contacts>0;
-    car.vy+=(verticalForce/mass)*dt;
-    car.av+=(pitchTorque/inertia)*dt;
 
-    // Mid-air pitch control: gas rotates nose-down, brake rotates nose-up.
-    if(!car.grounded) car.av+=(brake-throttle)*2.25*dt;
-    car.av*=Math.pow(car.grounded?.965:.992,dt*60);
-    car.vy=Math.min(car.vy,1050);
+    // Engine force follows the car's forward axis and is transferred through the tyres.
+    if(car.grounded) {
+      const traction=throttle*(620-Math.min(300,speed*.55));
+      const braking=brake?(Math.abs(car.vx)>12?Math.sign(car.vx)*900:0):0;
+      const drag=car.vx*(car.grounded?1.05:.22);
+      forceX+=traction*c-braking-drag;
+      forceY+=traction*s;
+    } else {
+      // In the air, controls provide limited pitch authority, not instant rotation.
+      torque+=(brake-throttle)*620;
+      forceX+=-car.vx*.18;
+    }
+
+    // Integrate linear and angular motion.
+    car.vx+=forceX/mass*dt;
+    car.vy+=forceY/mass*dt;
+    car.av+=torque/inertia*dt;
+    car.av*=Math.pow(car.grounded?.90:.985,dt*60);
+    car.vx=Math.max(-170,Math.min(560,car.vx));
+    car.vy=Math.max(-900,Math.min(1100,car.vy));
     car.x+=car.vx*dt;
     car.y+=car.vy*dt;
     car.angle+=car.av*dt;
-    if(car.angle>Math.PI*4)car.angle-=Math.PI*2;
-    if(car.angle< -Math.PI*4)car.angle+=Math.PI*2;
     car.wheelSpin+=car.vx/car.wheelR*dt;
 
-    // Prevent deep terrain tunnelling at high speed with a conservative body check.
-    const bodyGround=terrain(car.x)-car.y;
-    if(bodyGround<22 && car.vy>0) {
-      car.y=terrain(car.x)-22;
-      car.vy=Math.min(0,-car.vy*.12);
+    // Re-check wheel overlap after integration and resolve it along the terrain normal.
+    let deepest=null;
+    for(const off of wheelOffsets) {
+      const rx=off*c-18*s, ry=off*s+18*c;
+      const wx=car.x+rx, wy=car.y+ry;
+      const terrainSlope=slope(wx), nlen=Math.sqrt(1+terrainSlope*terrainSlope);
+      const nx=-terrainSlope/nlen, ny=-1/nlen;
+      const surfaceY=terrain(wx);
+      const penetration=(wy+car.wheelR*nlen-surfaceY)/nlen;
+      if(penetration>0 && (!deepest||penetration>deepest.penetration))
+        deepest={penetration,nx,ny,rx,ry};
     }
-    if(Math.abs(car.angle)>2.65 && car.grounded && speed>90) {finish("crash");return;}
-    if(speed>130 && car.grounded && Math.random()<dt*8)
+    if(deepest) {
+      car.x+=deepest.nx*deepest.penetration;
+      car.y+=deepest.ny*deepest.penetration;
+      const vn=car.vx*deepest.nx+car.vy*deepest.ny;
+      if(vn<0) {car.vx-=deepest.nx*vn*1.12;car.vy-=deepest.ny*vn*1.12;}
+      car.grounded=true;
+    }
+
+    // Keep the body from passing through the terrain on extreme landings.
+    const bodyBottom=car.y+Math.abs(Math.cos(car.angle))*25+Math.abs(Math.sin(car.angle))*58;
+    if(bodyBottom>terrain(car.x)-5 && car.vy>0) {
+      car.y-=bodyBottom-(terrain(car.x)-5);
+      car.vy=Math.min(0,car.vy*.15);
+      car.av*=.82;
+    }
+    if(Math.abs(car.angle)>2.55 && car.grounded && speed>105) {finish("crash");return;}
+    if(speed>125 && car.grounded && Math.random()<dt*7)
       particles.push({x:car.x-25,y:terrain(car.x)-8,vx:-car.vx*.12,vy:-35,life:.35});
 
     distance=Math.max(distance,(car.x-130)/10);
