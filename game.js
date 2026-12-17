@@ -84,7 +84,7 @@
     let contacts=[];
     for(const off of offsets) {
       const p=wheelWorld(off), ground=terrain(p.x)-car.wheelR;
-      const penetration=p.y+car.wheelR-ground;
+      const penetration=p.y-ground;
       if(penetration>0) {
         contacts.push({off,p,ground,penetration});
         car.grounded=true;
